@@ -1,8 +1,10 @@
 # Grove · 墨与纸
 
-一个偏爱阅读的 GitHub 客户端。用暖白纸面、紧凑排版和清晰导航，浏览项目、阅读文档、收藏值得再看的内容。
+**把 GitHub 仓库变成一座随身的纸面图书馆。**
 
-**目前仅支持 Android 8.0+ · Kotlin + Jetpack Compose · 正式版 0.5.4**
+面向习惯用 GitHub 沉淀知识库、读书笔记、研究文档与电子书的阅读者。用暖白纸面、紧凑排版和极简导航，将 Markdown 笔记、图表公式、表格与数百 MB 电子书原件统一收进一个克制的 Android 阅读器。
+
+**Android 8.0+ · Kotlin + Jetpack Compose · 正式版 0.6.0**
 
 <p align="center">
   <img src="docs/screenshots/overview.png" width="900" alt="Grove 产品界面：收藏搜索、最近访问、发现和个人页，四张实际页面叠放展示">
@@ -10,50 +12,49 @@
 
 <sub>实际 Compose 页面，使用示例数据在 Robolectric 原生图形模式下渲染。图片预览已在 Android 14 真机验证，完整验证范围见开发指南。</sub>
 
-## 可以做什么
+## 为什么是 Grove
 
-| 场景 | 功能 |
-| --- | --- |
-| 阅读项目 | 默认阅读 README；阅读目录、字号、纸色与专注阅读；底部文件面板快捷切换文档，按需展开文件搜索；右上角更多切换分支或查看 Issues |
-| 阅读 Markdown | 表格优先适宽、长内容换行，宽表格横向滚动；封面书架自动排列；任务列表、代码高亮、Mermaid、KaTeX 公式与相对图片链接；普通文档与源码支持快捷回到顶部 |
-| 查看附件 | 图片缩放与长按保存、SVG 预览 / 源码切换、PDF 分页、进度保存与细步缩放、Excel / CSV 多工作表 |
-| 阅读电子书 | 未加密 EPUB 2 / 3、MOBI、AZW3（KF8）；支持读取仓库内与 GitHub Release 附件（含私有仓 >100 MB 大书）；目录、切章、字号与纸色；本章滚动进度和全书估算进度；左右滑动切章 |
-| 文件与缓存 | PDF 与电子书下载进度、后台及熄屏下载、失败后重试续传；「我的 → 设置 → 缓存管理」查看大小、一键清理 |
-| 管理收藏 | GitHub Star 添加与移除；点击右上角搜索全部 Star、本机文档书签；书签显示文件路径，长路径中间省略，点击目录图标展开或收起；下拉刷新、上拉加载 |
-| 浏览发现 | 按领域和语言筛选高星项目、近 30 天新项目；支持 GitHub 项目搜索，返回时保留滚动位置 |
-| 接着阅读 | 最近访问可置顶、排序和移除；按账号记住列表 / 卡片模式、书签与阅读位置 |
-| 查看讨论 | 只读 Issues、Open / Closed 筛选、详情与评论滚动加载 |
+市面上的 GitHub 客户端大多面向代码评审与 Issue 协作，看长文、翻知识库和读电子书都很累。Grove 只专注一件事——**安静、顺手地阅读 GitHub 上的知识资产**：
 
-「足迹」页展示访问记录；登录后的全部账号项目位于「我的 → 我的项目」。底部导航在切换后保留各自打开的项目页面与阅读位置，页面内返回逐层回到入口；再次点击已选中的「足迹」可直接回到访问记录首页。访客可以阅读公开仓库，自己的 GitHub 账号授权后可访问获准的私有仓库。
+- **纸面阅读体验**：纸白 / 暖纸双色纸面、衬线标题与紧凑版式、专注阅读模式；自动排版封面书架、适宽表格、KaTeX 数学公式、Mermaid 图表与源码高亮，阅读进度与书签自动保存在本机。
+- **笔记与大体积电子书一体化**：原生支持未加密 **EPUB 2 / 3、MOBI、AZW3（KF8）与 PDF**；支持直接点击 Markdown 中的 **GitHub Release 附件链接**（含私有仓库），突破 Contents API 的 100 MB 单文件限制，流式下载、断点续传、后台与熄屏续跑。
+- **离线书架与精细化存储**：已下载电子书独立保存在应用私有目录并自动提取真实书名，在「我的 → 已下载书籍」即可按最近阅读或体积排序、**无网秒开**、单本删除；缓存管理将**已下载书籍、未完成下载与临时缓存**分层统计与清理，清缓存不误删书籍。
+- **本地解析、克制隐私**：Markdown、Mermaid、KaTeX、Excel 与 MOBI 解析器全部随 APK 离线打包，不经过第三方文档服务；GitHub App Device Flow 最小权限授权（内容与 Issues 只读，仅 Star 可写），令牌由 Android Keystore 加密，下载重定向绝不转发凭据，退出账号自动清除该账号本机私库书籍。
 
-## 下载
+## 核心能力一览
 
-- [下载 Android APK · v0.5.4](https://github.com/yunxiange/grove/releases/download/v0.5.4/Grove-0.5.4.apk)
-- [版本说明与附件](https://github.com/yunxiange/grove/releases/tag/v0.5.4) · [SHA-256 校验文件](https://github.com/yunxiange/grove/releases/download/v0.5.4/Grove-0.5.4-SHA256.txt)
+| 场景 | 能力 |
+| :--- | :--- |
+| **知识库与文档** | 默认直达 README；目录导航、字号、纸色、专注阅读与回到顶部；底部快捷文件面板（支持目录筛选与按需搜索）；右上角切换分支与只读 Issues |
+| **电子书与 PDF** | EPUB 2 / 3、MOBI、AZW3（KF8）左右滑动切章、目录、本章与全书进度；PDF 分页、细步缩放（100%–300%）与页码持久化；支持仓库内及 GitHub Release 大文件（含私有仓 >100 MB） |
+| **离线与存储管理** | 「我的 → 已下载书籍」支持离线直开、按最近阅读 / 体积排序与单本删除；「设置 → 缓存管理」按已下载书籍、未完成下载（`.part`）、临时缓存三类独立清理 |
+| **图表与附件** | 图片缩放与长按保存、SVG 预览 / 源码切换、Excel / CSV 多工作表预览；封面书架自动网格排版 |
+| **收藏、足迹与发现** | 底部四导航各自独立保留阅读会话；访问记录支持置顶、排序与移除；GitHub Star 管理与全量 Star 搜索；带路径展开的本机文档书签；按领域 / 语言浏览与搜索发现 |
 
-提供不可调试的 Release APK，支持 Android 8.0+。为兼容已有安装，沿用此前版本的开发签名证书，可直接覆盖升级并保留本机记录；这与应用商店专用发布签名不同。此版本在 GitHub 正式发布，尚未上架应用商店。
+## 下载与安装
+
+- [下载 Android APK · v0.6.0](https://github.com/yunxiange/grove/releases/download/v0.6.0/Grove-0.6.0.apk)
+- [版本说明与附件](https://github.com/yunxiange/grove/releases/tag/v0.6.0) · [SHA-256 校验文件](https://github.com/yunxiange/grove/releases/download/v0.6.0/Grove-0.6.0-SHA256.txt)
+
+提供不可调试的 Release APK，支持 Android 8.0+。为兼容已有安装，沿用此前版本的开发签名证书，可直接覆盖升级并保留账号、书签、足迹和偏好（这与应用商店专用发布签名不同；目前仅在 GitHub 发布，尚未上架应用商店）。
 
 ## 本地构建
 
-需要 **JDK 17+、Android SDK 35、Build Tools 35.0.0**。用 Android Studio 打开项目，或设置好 `JAVA_HOME` 与 Android SDK 后执行：
+需要 **JDK 17+（推荐 JDK 21）、Android SDK 35、Build Tools 35.0.0**。用 Android Studio 打开项目，或配置好 `JAVA_HOME` 与 Android SDK 后执行：
 
 ```sh
 ./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 ```
 
-APK 输出：`app/build/outputs/apk/debug/app-debug.apk`。阅读器资源已打包进工程，普通 Android 构建无需 Node.js。
+APK 输出：`app/build/outputs/apk/debug/app-debug.apk`。阅读器前端资源已打包进工程，常规 Android 构建无需 Node.js。
 
 修改 `reader/src/` 时，需要 Node.js 22.12+，在 `reader/` 内执行 `npm ci && npm test && npm run build`。
 
 - [开发指南：构建、GitHub 授权、文件预览与测试](docs/development.md)
 - [界面图来源与叠放布局](docs/screenshots/README.md)
 
-## 当前状态
+## 权限、安全与边界
 
-普通用户无需创建 GitHub App 或填写 Client ID。GitHub App 已配置 Starring 读写权限，仓库内容、Issues 与元数据保持只读；已有用户若遇到 Star 权限提示，请重新登录并接受权限更新。私有仓库仅在用户与应用均获准访问时可读，组织仓库可能需要管理员批准。
-
-图片空白修复已在 OnePlus 8T（Android 14、WebView 156）真机确认；PDF、Excel 和登录 / Star / 私有仓库的完整端到端流程仍需更多设备验证。预览诊断默认关闭，需要时在「我的 → 设置 → 关于 Grove → 开发者选项」开启。
-
-项目内容和 Issues 为只读，Star 支持写入。本机书签和阅读记录暂不支持跨设备同步。GitHub 登录凭据由 Android Keystore 加密保存；工程中的 Client ID 和应用 slug 是公开标识，APK 不包含应用私钥或 Client Secret。
-
-匿名访问受 GitHub API 额度限制。电子书不支持 DRM；全书进度为估算值。MOBI / AZW3 采用文字重排，不还原原书全部样式，不支持 KFX。后台下载不保证系统强制结束进程后的自动续跑；重新打开同一版本文件可重试续传。预览大小、表格行列与分支数量等边界见[开发指南](docs/development.md#文件预览)。
+- **零配置登录与最小权限**：普通用户无需自建 GitHub App 或填写 Client ID。工程内置公开 Client ID 与 App slug，APK 不含私钥或 Client Secret；仅申请内容 / Issues / 元数据只读与 Starring 读写权限，私有仓库仅在用户与应用均获准访问时可读。
+- **本机数据边界**：书签、阅读进度和偏好保存在本机，暂不支持跨设备同步；已下载电子书仅保存在当前账号的 Grove 私有目录，退出或切换账号时自动清除。
+- **格式与平台边界**：匿名访问受 GitHub API 额度限制；电子书仅支持未加密文件，不支持 DRM 与 KFX，全书进度为估算值；后台下载不保证系统强制杀进程后的自动续跑，重新打开同版本文件可断点续传。完整技术边界与验证记录见 [开发指南](docs/development.md#文件预览)。

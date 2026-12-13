@@ -102,6 +102,13 @@ object EpubArchive {
         if(href.isBlank())null else resolve(path,href)
     }.getOrNull()
     fun chapter(file:File,path:String):String=ZipFile(file).use{text(read(it,entryPath(path)))}
+    /** Metadata-only indexing avoids parsing every chapter of a large book. */
+    fun title(file:File):String?=ZipFile(file).use{zip->
+        val container=xml(read(zip,"META-INF/container.xml"))
+        val path=elements(container,"rootfile").firstOrNull()?.getAttribute("full-path")?.let(::entryPath)?:return null
+        val metadata=elements(xml(read(zip,path)),"metadata").firstOrNull()?:return null
+        elements(metadata,"title").firstNotNullOfOrNull{cleanTitle(it.textContent)}
+    }
     fun open(file:File):EpubBook=ZipFile(file).use{zip->
         val entries=zip.entries();var count=0;val names=hashSetOf<String>()
         while(entries.hasMoreElements()) {

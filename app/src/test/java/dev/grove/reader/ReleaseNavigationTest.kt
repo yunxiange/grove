@@ -93,6 +93,8 @@ class ReleaseNavigationTest {
         assertNull(model.state.value.document)
         model.navigate(Destination.LIBRARY);await{model.state.value.document?.attachment!=null}
         val book=model.state.value.document!!
+        await{!model.state.value.cacheBusy}
+        assertEquals("Read book",model.state.value.downloadedBooks.single().displayName)
         assertEquals("https://github.com/owner/notes/releases/download/books-v1/book.epub",book.url)
         model.progress(book.key,.6f);model.flushProgress();model.toggleBookmark()
         val bookmark=model.state.value.bookmarks.single()

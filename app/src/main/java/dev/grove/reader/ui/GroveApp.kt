@@ -62,6 +62,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.grove.reader.BuildConfig
 import dev.grove.reader.GroveState
 import dev.grove.reader.GroveViewModel
+import dev.grove.reader.DownloadedSort
+import dev.grove.reader.data.DownloadedBook
 import dev.grove.reader.domain.*
 import java.time.Instant
 import java.time.LocalDate
@@ -125,7 +127,7 @@ fun GroveApp(model:GroveViewModel) {
         medium=androidx.compose.foundation.shape.RoundedCornerShape(4.dp),
         large=androidx.compose.foundation.shape.RoundedCornerShape(6.dp),
         extraLarge=androidx.compose.foundation.shape.RoundedCornerShape(8.dp))) {
-        BackHandler(enabled=s.project!=null){model.back()}
+        BackHandler(enabled=s.project!=null||s.downloadedBooksPage){model.back()}
         Scaffold(containerColor=Paper,bottomBar={if(!s.immersive||loadingFile)BottomNavigation(s.destination,model::navigate)}) { padding ->
             Column(Modifier.fillMaxSize().padding(padding)) {
                 screens.SaveableStateProvider(screenKey) {
@@ -148,7 +150,7 @@ fun GroveApp(model:GroveViewModel) {
                         Destination.LIBRARY -> LibraryPage(s,model,onAdd={add=true},onProjects={importing=false;imports=true})
                         Destination.SAVED -> SavedPage(s,model)
                         Destination.DISCOVER -> DiscoveryPage(s,model,discoveryListState,discoveryCategoryScroll)
-                        Destination.PROFILE -> ProfilePage(s,model,{importing=false;imports=true},{addedRepos=true})
+                        Destination.PROFILE -> if(s.downloadedBooksPage)DownloadedBooksPage(s,model)else ProfilePage(s,model,{importing=false;imports=true},{addedRepos=true})
                     }
                 }
                 }
@@ -597,6 +599,7 @@ private fun formatStars(stars:Int)=if(stars>=1000)"%.1fk".format(stars/1000f)els
 }
 
 @Composable private fun ColumnScope.ProfilePage(s:GroveState,model:GroveViewModel,projects:()->Unit,addedRepos:()->Unit) {
+    LaunchedEffect(Unit){model.refreshCacheSize()}
     var showSettings by remember {mutableStateOf(false)}
     CompactHeader("我的") {
         IconButton(onClick={showSettings=true}){Icon(Icons.Outlined.Settings,"设置",Modifier.size(21.dp))}
@@ -618,6 +621,8 @@ private fun formatStars(stars:Int)=if(stars>=1000)"%.1fk".format(stars/1000f)els
         PreferenceRow(Icons.Outlined.FolderOpen,"我的项目",if(s.username.isBlank())"登录后查看你的公开与私有仓库"else"查看我的公开与私有仓库",projects)
         PreferenceRow(Icons.Outlined.StarBorder,"GitHub Star","查看和管理已 Star 的仓库"){model.openSaved(false)}
         PreferenceRow(Icons.Outlined.BookmarkBorder,"文档书签","${s.bookmarks.size} 枚书签，随时回到保存的页面"){model.openSaved(true)}
+        PreferenceRow(Icons.Outlined.Download,"已下载书籍",if(s.downloadedBooks.isEmpty())"暂无已下载书籍"else
+            "${s.cacheUsage.books.count} 本 · ${formatCacheSize(s.cacheUsage.books.bytes)}",model::openDownloadedBooks)
         Text("继续阅读",Modifier.padding(top=26.dp,bottom=13.dp),fontSize=11.sp,color=Muted)
         val resume=s.resume
         if(resume==null) {
@@ -639,6 +644,36 @@ private fun formatStars(stars:Int)=if(stars>=1000)"%.1fk".format(stars/1000f)els
         Text("阅读位置和文档书签保存在本机",Modifier.padding(top=26.dp,bottom=24.dp),fontSize=9.sp,color=Muted)
     }
 }
+@Composable private fun ColumnScope.DownloadedBooksPage(s:GroveState,model:GroveViewModel) {
+    var deleting by remember{mutableStateOf<DownloadedBook?>(null)}
+    CompactHeader("已下载书籍",onBack=model::back)
+    HorizontalDivider(color=Rule)
+    Row(Modifier.fillMaxWidth().padding(horizontal=20.dp),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+        DownloadedSort.entries.forEach{sort->FilterChip(selected=s.downloadedSort==sort,onClick={model.setDownloadedSort(sort)},label={Text(sort.label,fontSize=11.sp)})}
+    }
+    s.cacheMessage?.let{Text(it,Modifier.padding(horizontal=20.dp,vertical=8.dp),fontSize=11.sp,color=Muted)}
+    val books=when(s.downloadedSort){DownloadedSort.RECENT->s.downloadedBooks.sortedByDescending{it.lastOpenedAt};DownloadedSort.SIZE->s.downloadedBooks.sortedByDescending{it.size}}
+    LazyColumn(Modifier.weight(1f).testTag("downloaded-books"),contentPadding=PaddingValues(horizontal=20.dp,vertical=8.dp)) {
+        if(books.isEmpty())item{Text("暂无已下载书籍",Modifier.padding(vertical=32.dp),fontSize=13.sp,color=Muted)}
+        items(books,key={it.localPath}){book->
+            Row(Modifier.fillMaxWidth().testTag("downloaded-book-${book.path}").clickable(enabled=!s.cacheBusy){model.openDownloadedBook(book)}
+                .padding(vertical=14.dp),verticalAlignment=Alignment.CenterVertically) {
+                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                    Text(book.displayName,fontFamily=FontFamily.Serif,fontSize=17.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
+                    Text("${book.kind.name} · ${formatCacheSize(book.size)}",fontSize=10.sp,color=Muted)
+                    Text("${book.repo.owner} / ${book.repo.name}",fontSize=10.sp,color=Muted)
+                    if(book.progress>0)Text("已读 ${(book.progress*100).toInt()}%",fontSize=10.sp,color=Muted)
+                }
+                IconButton(onClick={deleting=book},enabled=!s.cacheBusy){Icon(Icons.Outlined.DeleteOutline,"删除 ${book.displayName}",Modifier.size(19.dp),tint=Muted)}
+            }
+            HorizontalDivider(color=Rule)
+        }
+    }
+    deleting?.let{book->AlertDialog(onDismissRequest={deleting=null},title={Text("删除本机书籍？")},
+        text={Text("仅删除「${book.displayName}」的本机文件，保留书签与阅读进度。")},
+        confirmButton={TextButton(onClick={deleting=null;model.deleteDownloadedBook(book)}){Text("删除")}},
+        dismissButton={TextButton(onClick={deleting=null}){Text("取消")}})}
+}
 private enum class ProfilePanel(val title:String) {
     SETTINGS("设置"),READING("阅读偏好"),ACCOUNT("仓库与账号"),ABOUT("关于 Grove"),DEVELOPER("开发者选项"),CACHE("缓存管理");
     val parent:ProfilePanel? get()=when(this){SETTINGS->null;DEVELOPER->ABOUT;else->SETTINGS}
@@ -646,6 +681,11 @@ private enum class ProfilePanel(val title:String) {
 @Composable private fun ProfileSettingsSheet(s:GroveState,model:GroveViewModel,onDismiss:()->Unit,addedRepositories:()->Unit) {
     val context=LocalContext.current
     var panel by remember{mutableStateOf(ProfilePanel.SETTINGS)}
+    var clearAll by remember{mutableStateOf(false)}
+    if(clearAll)AlertDialog(onDismissRequest={clearAll=false},title={Text("全部清空？")},
+        text={Text("会同时删除本账号已下载书籍、未完成下载与临时缓存。保留登录、书签、足迹与阅读进度。")},
+        confirmButton={TextButton(onClick={clearAll=false;model.clearCache()}){Text("确认清空")}},
+        dismissButton={TextButton(onClick={clearAll=false}){Text("取消")}})
     ModalBottomSheet(onDismissRequest=onDismiss,containerColor=Paper,tonalElevation=0.dp) {
         CompactHeader(panel.title,onBack=panel.parent?.let{parent->{panel=parent}}) {
             IconButton(onClick=onDismiss){Icon(Icons.Outlined.Close,"关闭个人设置",Modifier.size(19.dp))}
@@ -704,15 +744,21 @@ private enum class ProfilePanel(val title:String) {
                     HorizontalDivider(color=Rule)
                 }
                 ProfilePanel.CACHE -> {
-                    Column(Modifier.padding(top=24.dp),verticalArrangement=Arrangement.spacedBy(20.dp)) {
-                        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-                            Text("缓存大小",Modifier.weight(1f),fontSize=13.sp)
-                            if(s.cacheBusy)CircularProgressIndicator(Modifier.size(16.dp),strokeWidth=1.dp,color=Muted)
-                            else Text(s.cacheBytes?.let(::formatCacheSize)?:"—",fontSize=20.sp,fontFamily=FontFamily.Serif)
+                    Column(Modifier.padding(top=12.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                        PreferenceRow(Icons.AutoMirrored.Outlined.MenuBook,"已下载书籍","${s.cacheUsage.books.count} 本 · ${formatCacheSize(s.cacheUsage.books.bytes)}") {
+                            onDismiss();model.openDownloadedBooks()
                         }
-                        Text("清理临时文档和附件。登录状态、书签、足迹及阅读进度会保留；再次打开内容时会重新下载。",fontSize=11.sp,lineHeight=21.sp,color=Muted)
+                        Text("未完成下载 · ${s.cacheUsage.unfinished.count} 份",Modifier.padding(top=12.dp),fontSize=13.sp)
+                        Text(formatCacheSize(s.cacheUsage.unfinished.bytes),fontSize=12.sp,color=Muted)
+                        TextButton(onClick=model::clearUnfinishedDownloads,enabled=!s.cacheBusy&&!s.authBusy&&s.cacheUsage.unfinished.count>0){Text("清理未完成",fontSize=12.sp)}
+                        HorizontalDivider(color=Rule)
+                        Text("临时缓存",Modifier.padding(top=12.dp),fontSize=13.sp)
+                        Text(formatCacheSize(s.cacheUsage.temporary.bytes),fontSize=12.sp,color=Muted)
+                        Text("接口、图片、表格与旧缓存；清理后保留已下载书籍。",fontSize=10.sp,color=Muted)
+                        TextButton(onClick=model::clearTemporaryCache,enabled=!s.cacheBusy&&!s.authBusy&&s.cacheUsage.temporary.bytes>0){Text("清理临时缓存",fontSize=12.sp)}
+                        HorizontalDivider(color=Rule)
                         s.cacheMessage?.let{Text(it,fontSize=11.sp,color=Muted)}
-                        Button(onClick=model::clearCache,enabled=!s.cacheBusy&&!s.authBusy&&(s.cacheBytes?:0)>0,modifier=Modifier.fillMaxWidth()){Text("一键清理")}
+                        TextButton(onClick={clearAll=true},enabled=!s.cacheBusy&&!s.authBusy,modifier=Modifier.fillMaxWidth(),colors=ButtonDefaults.textButtonColors(contentColor=Muted)){Text("全部清空",fontSize=11.sp)}
                     }
                 }
             }

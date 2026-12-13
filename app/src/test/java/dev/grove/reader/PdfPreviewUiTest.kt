@@ -106,7 +106,7 @@ class PdfPreviewUiTest {
             assertEquals(null,model.state.value.document)
             assertEquals(Destination.PROFILE,model.state.value.destination)
             org.junit.Assert.assertFalse(app.cacheDir.resolve("github").walkTopDown().any{it.extension=="part"})
-            org.junit.Assert.assertTrue(app.cacheDir.resolve("github/attachments").walkTopDown().any{it.isFile&&it.length()==source.length()})
+            org.junit.Assert.assertTrue(app.filesDir.resolve("books").walkTopDown().any{it.isFile&&it.length()==source.length()})
         }finally{release.countDown()}
     }
     @Test fun zoomUsesTenPercentStepsInBothDirectionsAndCanResetWithoutCycling() {

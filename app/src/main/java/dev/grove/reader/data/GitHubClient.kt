@@ -22,15 +22,23 @@ class GitHubException(message: String, val status: Int? = null) : Exception(mess
 
 class GitHubClient(private val cacheDir: File, private val token: () -> String = { "" },
     private val account: () -> String = { "anonymous" },
+    filesDir:File=if(cacheDir.name=="github")File(cacheDir.parentFile!!.parentFile,"files")else File(cacheDir,"persistent"),
     private val connectionFactory: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }) {
+    val books=DownloadedBooks(filesDir,account)
+    private val attachments=if(cacheDir.name=="github")File(cacheDir.parentFile,"attachments")else File(cacheDir,"attachments")
+    private val fileGeneration get()=fileGenerations.getOrPut(cacheDir.absolutePath){java.util.concurrent.atomic.AtomicLong()}
     // Shared across clients too: an Activity can be recreated while its service is downloading.
-    companion object { private val attachmentLocks=java.util.concurrent.ConcurrentHashMap<String,Mutex>() }
+    companion object {
+        private val attachmentLocks=java.util.concurrent.ConcurrentHashMap<String,Mutex>()
+        private val fileGenerations=java.util.concurrent.ConcurrentHashMap<String,java.util.concurrent.atomic.AtomicLong>()
+    }
     suspend fun request(path: String, allowCache: Boolean = true,accept:String="application/vnd.github+json"): String = withContext(Dispatchers.IO) {
         val credential = token()
         val variant=if(accept=="application/vnd.github+json")""else"|$accept"
         val key = MessageDigest.getInstance("SHA-256").digest((credential.hashCode().toString()+path+variant).toByteArray()).joinToString("") { "%02x".format(it) }
         val file = File(cacheDir, "$key.json")
         val etagFile = File(cacheDir, "$key.etag")
+        check(privatePath(cacheDir)&&privatePath(file)&&privatePath(etagFile)){"缓存目录不可用。"}
         cacheDir.mkdirs()
         val connection = connectionFactory(URL("https://api.github.com$path"))
         try {
@@ -72,7 +80,7 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
     }
 
     private fun trimCache() {
-        val files = cacheDir.listFiles { f -> f.extension == "json" }?.sortedByDescending { it.lastModified() }.orEmpty()
+        val files = cacheDir.listFiles { f -> f.extension == "json"&&privatePath(f) }?.sortedByDescending { it.lastModified() }.orEmpty()
         files.drop(100).forEach { it.delete(); File(cacheDir, it.nameWithoutExtension+".etag").delete() }
     }
     suspend fun project(id: RepoId) = parseProject(JSONObject(request("/repos/${id.fullName}")))
@@ -84,20 +92,44 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
     }
     suspend fun readme(id: RepoId, ref: String): Document = decodeDocument(id, ref,
         JSONObject(request("/repos/${id.fullName}/readme?ref=${encode(ref)}")))
+    suspend fun document(id:RepoId,ref:String,path:String,onDownloadProgress:suspend (FileDownloadProgress)->Unit={}):Document=
+        document(id,ref,path,null,onDownloadProgress)
     suspend fun document(id: RepoId, ref: String, path: String,
-        onDownloadProgress:suspend (FileDownloadProgress)->Unit={}): Document {
-        releaseLink(id,ref,path)?.let{return releaseDocument(it,onDownloadProgress)}
+        titleHint:String?,
+        onDownloadProgress:suspend (FileDownloadProgress)->Unit): Document {
+        val expectedAccount=account()
+        val generation=fileGeneration.get()
+        try {
+            val doc=documentOnline(id,ref,path,titleHint,onDownloadProgress){
+                if(account()!=expectedAccount||fileGeneration.get()!=generation)throw kotlinx.coroutines.CancellationException("账号已切换")
+            }
+            if(account()!=expectedAccount||fileGeneration.get()!=generation)throw kotlinx.coroutines.CancellationException("账号已切换")
+            return doc
+        }catch(e:kotlinx.coroutines.CancellationException){throw e}
+        catch(e:Exception) {
+            val offline=e is java.io.IOException||(e is GitHubException&&
+                ((e.status?:0)>=500||e.status==429||(e.status==null&&Regex("网络连接失败|下载失败").containsMatchIn(e.message.orEmpty()))))
+            if(offline&&account()==expectedAccount&&fileGeneration.get()==generation) {
+                withContext(Dispatchers.IO){books.find(id,ref,path)?.let{books.open(it)}}?.let{return it}
+            }
+            throw e
+        }
+    }
+    private suspend fun documentOnline(id:RepoId,ref:String,path:String,titleHint:String?,onDownloadProgress:suspend (FileDownloadProgress)->Unit,valid:()->Unit):Document {
+        releaseLink(id,ref,path)?.let{return releaseDocument(it,titleHint,onDownloadProgress,valid)}
         val expectedAccount=account()
         val route="/repos/${id.fullName}/contents/${encodePath(path)}?ref=${encode(ref)}"
         val streamedType=streamedPreviewType(path)
         val json=JSONObject(request(route,accept=if(streamedType!=null)"application/vnd.github.object+json"else"application/vnd.github+json"))
         if(streamedType==null&&json.optLong("size")>20_000_000L)throw GitHubException("文件超过 20 MB，请在 GitHub 中打开。")
-        if(streamedType!=null&&json.optString("encoding")!="base64")return downloadAttachment(id,ref,path,route,json,expectedAccount,streamedType,onDownloadProgress)
+        if(streamedType!=null&&json.optString("encoding")!="base64")return downloadAttachment(id,ref,path,route,json,expectedAccount,streamedType,onDownloadProgress,titleHint=titleHint,valid=valid)
         return if(json.optString("encoding")=="base64") {
             currentCoroutineContext().ensureActive()
             if(account()!=expectedAccount)throw kotlinx.coroutines.CancellationException("账号已切换")
             streamedType?.let{onDownloadProgress(FileDownloadProgress(0,json.optLong("size").takeIf{it>0},it.kind))}
-            val doc=decodeDocument(id,ref,json)
+            val doc=withContext(Dispatchers.IO){
+                valid();decodeDocument(id,ref,json,titleHint,valid)
+            }
             streamedType?.let{type->doc.attachment?.let{attachment->
                 val size=File(attachment.localPath).length()
                 onDownloadProgress(FileDownloadProgress(size,size,type.kind))
@@ -110,20 +142,35 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
             decodeFile(id,ref,path,bytes,json.optString("sha"))
         }
     }
-    private fun decodeDocument(id: RepoId, ref: String, json: JSONObject): Document {
+    private fun decodeDocument(id:RepoId,ref:String,json:JSONObject):Document=decodeDocument(id,ref,json,null)
+    private fun decodeDocument(id: RepoId, ref: String, json: JSONObject,titleHint:String?,valid:()->Unit={}): Document {
         val streamed=streamedPreviewType(json.optString("path"))!=null
         if ((!streamed&&json.optLong("size") > 20_000_000L) || json.optString("encoding") != "base64")
             throw GitHubException("文件超过预览大小限制，请在 GitHub 中打开。")
         val bytes = Base64.getMimeDecoder().decode(json.getString("content"))
-        return decodeFile(id,ref,json.getString("path"),bytes,json.optString("sha"))
+        return decodeFile(id,ref,json.getString("path"),bytes,json.optString("sha"),titleHint,valid)
     }
-    private fun decodeFile(id: RepoId, ref: String, path: String, bytes: ByteArray, revision: String=""): Document {
+    private fun decodeFile(id: RepoId, ref: String, path: String, bytes: ByteArray, revision: String="", titleHint:String?=null,valid:()->Unit={}): Document {
+        valid()
         val preview=previewType(path,bytes)
         if(preview!=null) {
             if(preview.kind in setOf(PreviewKind.IMAGE,PreviewKind.SPREADSHEET) && bytes.size>10_000_000)throw GitHubException("图片和表格预览支持至多 10 MB 的文件。")
             if(preview.kind==PreviewKind.SPREADSHEET && bytes.take(2)==listOf(80.toByte(),75.toByte()))validateWorkbook(bytes)
-            val folder=File(cacheDir,"attachments/"+hash(account())).apply {mkdirs()}
+            val folder=File(attachments,hash(account())).apply {check(privatePath(this));mkdirs()}
+            if(preview.kind.downloadedBook) {
+                val expected=account();val generation=fileGeneration.get()
+                val staged=File(folder,hash("${id.fullName}:$ref:$path")+"-inline.part")
+                check(privatePath(staged))
+                try {
+                    staged.writeBytes(bytes)
+                    return books.commit(staged,id,ref,path,preview.kind,preview.mimeType,revision,titleHint){
+                        valid()
+                        if(account()!=expected||fileGeneration.get()!=generation)throw kotlinx.coroutines.CancellationException("账号已切换")
+                    }.document()
+                }finally{staged.delete()}
+            }
             val file=File(folder,hash("${id.fullName}:$ref:$path:$revision"))
+            check(privatePath(file))
             if(!file.exists()||revision.isBlank())file.writeBytes(bytes)
             val svg=preview.mimeType=="image/svg+xml"
             val sourceTooLarge=svg&&bytes.size>1_000_000
@@ -143,13 +190,14 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
             "GitHub 服务端不支持通过此接口读取该大文件，请在 GitHub 中下载后查看。" else null
     }
     private data class ReleaseAsset(val link:ReleaseLink,val revision:String,val digest:String)
-    private suspend fun releaseDocument(link:ReleaseLink,onDownloadProgress:suspend (FileDownloadProgress)->Unit):Document {
+    private suspend fun releaseDocument(link:ReleaseLink,titleHint:String?,onDownloadProgress:suspend (FileDownloadProgress)->Unit,valid:()->Unit):Document {
         val expectedAccount=account()
         val type=streamedPreviewType(link.assetName)?:throw GitHubException("暂不支持预览此 Release 附件，请在 GitHub 中下载后查看。")
         // Reauthorize metadata even on cache hits. Never use a browser download URL for a private asset.
         val json=try{JSONObject(request("/repos/${link.repo.fullName}/releases/tags/${encode(link.tag)}",false))}
         catch(e:GitHubException){if(e.status==404)throw GitHubException("未找到 Release ${link.tag}，请检查标签、登录和仓库授权。",404)else throw e}
         currentCoroutineContext().ensureActive()
+        valid()
         if(account()!=expectedAccount)throw kotlinx.coroutines.CancellationException("账号已切换")
         val assets=json.optJSONArray("assets")?:JSONArray()
         val releaseId=json.optLong("id")
@@ -162,7 +210,7 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
         // A stable ID plus updated_at/digest versions both completed caches and resumable partials.
         val release=ReleaseAsset(link,"$assetId:$updated:$digest",digest)
         return downloadAttachment(link.repo,link.ref,link.assetName,"/repos/${link.repo.fullName}/releases/assets/$assetId",
-            asset,expectedAccount,type,onDownloadProgress,release)
+            asset,expectedAccount,type,onDownloadProgress,release,titleHint,valid)
     }
     private suspend fun findPaginatedReleaseAsset(link:ReleaseLink,releaseId:Long,expectedAccount:String):JSONObject? {
         for(page in 1..10) {
@@ -176,28 +224,33 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
         return null
     }
     private suspend fun downloadAttachment(id:RepoId,ref:String,path:String,route:String,json:JSONObject,expectedAccount:String,type:PreviewType,
-        onDownloadProgress:suspend (FileDownloadProgress)->Unit,release:ReleaseAsset?=null):Document {
+        onDownloadProgress:suspend (FileDownloadProgress)->Unit,release:ReleaseAsset?=null,titleHint:String?=null,valid:()->Unit={}):Document {
         val key="${cacheDir.absolutePath}:$expectedAccount:${id.fullName}:$ref:$path"
         return attachmentLocks.getOrPut(key){Mutex()}.withLock {
-            streamAttachment(id,ref,path,route,json,expectedAccount,type,onDownloadProgress,release)
+            valid();streamAttachment(id,ref,path,route,json,expectedAccount,type,onDownloadProgress,release,titleHint,valid)
         }
     }
     private suspend fun streamAttachment(id:RepoId,ref:String,path:String,route:String,json:JSONObject,expectedAccount:String,type:PreviewType,
-        onDownloadProgress:suspend (FileDownloadProgress)->Unit,release:ReleaseAsset?):Document=withContext(Dispatchers.IO) {
+        onDownloadProgress:suspend (FileDownloadProgress)->Unit,release:ReleaseAsset?,titleHint:String?,valid:()->Unit):Document=withContext(Dispatchers.IO) {
         val label=type.kind.name
-        fun checkAccount(){if(account()!=expectedAccount)throw kotlinx.coroutines.CancellationException("账号已切换")}
+        val generation=fileGeneration.get()
+        fun checkAccount(){valid();if(account()!=expectedAccount||fileGeneration.get()!=generation)throw kotlinx.coroutines.CancellationException("账号已切换")}
         fun document(file:File)=Document(id,ref,path,"",Attachment(type.kind,type.mimeType,file.absolutePath))
         checkAccount()
-        val folder=File(cacheDir,"attachments/"+hash(expectedAccount)).apply{mkdirs()}
+        val folder=File(attachments,hash(expectedAccount)).apply{check(privatePath(this));mkdirs()}
         val revision=release?.revision?:json.optString("sha")
         val metadataSize=json.optLong("size",-1).takeIf{it>=0}
-        val target=File(folder,hash("${id.fullName}:$ref:$path:$revision"))
+        val target=if(type.kind.downloadedBook)books.target(id,ref,path,revision)else File(folder,hash("${id.fullName}:$ref:$path:$revision"))
+        check(privatePath(target))
         if(revision.isNotBlank()&&target.isFile&&target.length()>0&&
             (if(release!=null)metadataSize==null||target.length()==metadataSize else json.optLong("size")<=0||target.length()==json.optLong("size"))) {
-            checkAccount();return@withContext document(target)
+            checkAccount()
+            if(type.kind.downloadedBook)books.index(target,id,ref,path,type.kind,type.mimeType,revision,titleHint,::checkAccount)
+            return@withContext document(target)
         }
         val partialPrefix=hash("${id.fullName}:$ref:$path")+"-"
         val partial=File(folder,partialPrefix+hash(revision)+".part")
+        check(privatePath(partial)&&privatePath(target))
         folder.listFiles { f->f.name.startsWith(partialPrefix)&&f.extension=="part"&&f!=partial }?.forEach{it.delete()}
         var offset=if(revision.isNotBlank()&&partial.isFile)partial.length()else 0L
         val maximumSize=if(release!=null)metadataSize else json.optLong("size").takeIf{it>0}
@@ -233,7 +286,8 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
                 if(!actual.equals(sha256?.removePrefix("sha256:")?:revision,true))throw GitHubException("文件版本已变化或下载校验失败，请重试。")
             }
             currentCoroutineContext().ensureActive();checkAccount()
-            if(!partial.renameTo(target))throw java.io.IOException("Unable to commit attachment cache")
+            if(type.kind.downloadedBook)books.commit(partial,id,ref,path,type.kind,type.mimeType,revision,titleHint,::checkAccount)
+            else if(!partial.renameTo(target))throw java.io.IOException("Unable to commit attachment cache")
             if(account()!=expectedAccount){target.delete();throw kotlinx.coroutines.CancellationException("账号已切换")}
             report(total)
             return document(target)
@@ -418,7 +472,12 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
         if(previewType(uri.path,bytes)?.kind!=PreviewKind.IMAGE)throw GitHubException("此链接没有返回可预览的图片。")
         decodeFile(id,ref,"external/${hash(url)}/${uri.path.substringAfterLast('/').ifBlank{"image"}}",bytes).copy(originUrl=url)
     }
-    fun clearAccountFiles() {File(cacheDir,"attachments/"+hash(account())).deleteRecursively()}
+    fun clearAccountFiles() {
+        fileGeneration.incrementAndGet();books.clear()
+        ContentCache(File(attachments,hash(account()))).clear()
+        // Pre-index releases stored attachments beneath github/ too.
+        ContentCache(File(cacheDir,"attachments/"+hash(account()))).clear()
+    }
     suspend fun repositories(page:Int):List<Project> = parseProjects(JSONArray(request("/user/repos?affiliation=owner,collaborator,organization_member&sort=updated&per_page=30&page=$page",false)))
     suspend fun profile():UserProfile {val json=JSONObject(request("/user",false));return UserProfile(json.getLong("id").toString(),json.getString("login"))}
     suspend fun branches(id: RepoId, page: Int = 1): List<String> {

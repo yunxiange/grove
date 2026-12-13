@@ -17,6 +17,7 @@ import java.time.ZoneOffset
 import java.net.URI
 
 data class FilePickerState(val directory:String,val files:List<RepoFile> = emptyList(),val loading:Boolean=true,val error:String?=null)
+enum class DownloadedSort(val label:String) { RECENT("最近阅读"), SIZE("体积从大到小") }
 
 data class GroveState(
     val destination: Destination = Destination.LIBRARY,
@@ -49,6 +50,8 @@ data class GroveState(
     val openingDocument:DocumentTarget?=null,
     val previewDiagnosticsEnabled:Boolean=false,
     val cacheBytes:Long?=null,val cacheBusy:Boolean=false,val cacheMessage:String?=null,
+    val cacheUsage:CacheUsage=CacheUsage(),val downloadedBooks:List<DownloadedBook> = emptyList(),
+    val downloadedBooksPage:Boolean=false,val downloadedSort:DownloadedSort=DownloadedSort.RECENT,
 )
 
 class GroveViewModel(application: Application) : AndroidViewModel(application) {
@@ -56,7 +59,7 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
     private var store = ReadingStore(application,vault.accountId())
     private val auth = GitHubAuth(BuildConfig.GITHUB_CLIENT_ID,BuildConfig.GITHUB_APP_SLUG.isNotBlank())
     private val refreshLock=Any()
-    private val api = GitHubClient(File(application.cacheDir,"github"),::validToken,vault::accountId)
+    private val api = GitHubClient(File(application.cacheDir,"github"),::validToken,vault::accountId,filesDir=application.filesDir)
     private fun validToken():String = synchronized(refreshLock) {
         val revision=vault.revision
         val session=vault.session();val now=System.currentTimeMillis()/1000
@@ -77,6 +80,7 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
     private val imageStore=ImageStore(application.contentResolver)
     private val contentCache=ContentCache(application.cacheDir)
     private var cacheJob:Job?=null
+    private var cacheRefreshPending=false
     private val starJobs = mutableMapOf<String,Job>()
     private var starRevision = 0L
     private var starSearchJob:Job?=null
@@ -95,6 +99,7 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
     init {
         mutable.update{it.copy(username=vault.login())}
         refreshLibrary()
+        refreshCacheSize()
     }
     private fun refreshLibrary() {
         libraryJob?.cancel();val account=vault.accountId();val repos=(mutable.value.recentVisits.map{it.repo}+mutable.value.library).distinctBy{it.fullName.lowercase()}
@@ -106,6 +111,8 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     private fun switchAccount(profile:UserProfile?) {
+        cacheRefreshPending=false
+        cacheJob?.cancel()
         cancelDocumentLoads()
         dismissFilePicker()
         resetStarIndex()
@@ -115,6 +122,7 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
         store=ReadingStore(getApplication(),profile?.id?:"anonymous")
         mutable.value=GroveState(username=profile?.login.orEmpty(),library=store.library(),recentVisits=store.recentVisits(),recentSort=store.recentSort,libraryGrid=store.libraryGrid,bookmarks=store.bookmarks(),resume=store.resume(),fontSize=store.fontSize,warm=store.warm,previewDiagnosticsEnabled=store.previewDiagnosticsEnabled,destination=Destination.PROFILE)
         refreshLibrary()
+        refreshCacheSize()
     }
     private fun request(block: suspend () -> Unit) {
         lastRequest = block
@@ -195,13 +203,16 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
             issues=saved.issues,issue=saved.issue,closed=saved.closed,issuePage=saved.issuePage,moreIssues=saved.moreIssues,
             comments=saved.comments,commentPage=saved.commentPage,moreComments=saved.moreComments,issueProgress=saved.issueProgress,
             filePicker=null,loading=false,downloadProgress=null,openingDocument=saved.openingDocument,error=saved.error,discoverRefreshing=false,savedRefreshing=false)}
+        mutable.update{it.copy(downloadedBooksPage=saved.downloadedBooksPage)}
         saved.openingDocument?.let{target->documentLoads[target.key]?.let(::publishDocumentLoad)}
     }
     private fun returnToHome() {
         dismissFilePicker();flushProgress();requestJob?.cancel();readingHistory.clear();lastRequest=null
         val destination=mutable.value.destination
         tabSessions.remove(destination)
+        val booksPage=mutable.value.downloadedBooksPage
         restoreRepositoryScreen(destination,null)
+        mutable.update{it.copy(downloadedBooksPage=booksPage)}
     }
     fun addRepository(value: String): Boolean {
         val id = RepoId.parse(value) ?: return false
@@ -230,6 +241,7 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
             val ref=if(releaseLink(document.repo,document.ref,document.path)!=null)it.ref.takeUnless{r->r.startsWith("release:")}?:project.branch else document.ref
             it.copy(project=project,document=document,openingDocument=null,downloadProgress=null,ref=ref,tab=RepoTab.READ,raw=false,progress=progress,headings=emptyList())
         }
+        if(document.attachment?.kind?.downloadedBook==true)refreshCacheSize()
     }
     fun openBookmark(bookmark: Bookmark) {
         dismissFilePicker()
@@ -254,7 +266,7 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
         if(doc!=null){mutable.update{it.copy(loading=false,error=null)};display(doc)}
         else mutable.update{it.copy(loading=load.busy,downloadProgress=load.progress,error=load.error)}
     }
-    private fun startDocument(target:DocumentTarget,retry:Boolean=false) {
+    private fun startDocument(target:DocumentTarget,retry:Boolean=false,titleHint:String?=null) {
         requestJob?.cancel();lastRequest=null
         mutable.update{it.copy(openingDocument=target,document=null,tab=RepoTab.READ,loading=true,error=null,downloadProgress=null)}
         val existing=documentLoads[target.key]
@@ -267,11 +279,12 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
         documentLoads[target.key]=load;publishDocumentLoad(load)
         val read:suspend CoroutineScope.(String?)->Unit={transferId->
             try {
-                val doc=api.document(target.repo,target.ref,target.path){progress->withContext(Dispatchers.Main.immediate){
+                val doc=api.document(target.repo,target.ref,target.path,titleHint){progress->withContext(Dispatchers.Main.immediate){
                     if(transferId!=null)DocumentDownloadService.progress(transferId,progress)
                     if(documentLoads[target.key]===load){load.progress=progress;publishDocumentLoad(load)}
                 }}
                 ensureActive();load.document=doc;load.error=null
+                if(doc.attachment?.kind?.downloadedBook==true)refreshCacheSize()
             }catch(e:CancellationException){
                 if(generateSequence<Throwable>(e){it.cause}.any{it is DownloadPausedException})load.error="文件加载已暂停，点击重试继续。"
                 else throw e
@@ -301,6 +314,7 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
         val s=mutable.value
         when {
             s.filePicker!=null -> dismissFilePicker()
+            s.project==null&&s.downloadedBooksPage -> mutable.update{it.copy(downloadedBooksPage=false)}
             s.immersive&&s.openingDocument==null -> mutable.update { it.copy(immersive=false) }
             s.issue != null -> {
                 requestJob?.cancel();lastRequest=null
@@ -412,34 +426,113 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
         mutable.update{it.copy(previewDiagnosticsEnabled=enabled)}
     }
     fun refreshCacheSize() {
-        if(mutable.value.cacheBusy)return
+        if(mutable.value.cacheBusy){cacheRefreshPending=true;return}
+        cacheRefreshPending=false
         cacheJob?.cancel()
         cacheJob=viewModelScope.launch {
             mutable.update{it.copy(cacheBusy=true,cacheMessage=null)}
-            try{val bytes=withContext(Dispatchers.IO){contentCache.size()};mutable.update{it.copy(cacheBytes=bytes)}}
+            try{readStorageUsage()}
             catch(e:CancellationException){throw e}
             catch(_:Exception){mutable.update{it.copy(cacheMessage="暂时无法读取缓存大小，请重试。")}}
-            finally{mutable.update{it.copy(cacheBusy=false)}}
+            finally{finishCacheOperation()}
         }
     }
-    fun clearCache() {
+    private fun finishCacheOperation() {
+        mutable.update{it.copy(cacheBusy=false)}
+        if(cacheRefreshPending){cacheRefreshPending=false;refreshCacheSize()}
+    }
+    private suspend fun readStorageUsage() {
+        val account=vault.accountId()
+        val (books,usage)=withContext(Dispatchers.IO) {
+            val books=api.books.list().map{it.copy(progress=store.progress(it.key))}
+            val (unfinished,temporary)=contentCache.usage()
+            books to CacheUsage(StorageUsage(books.sumOf{it.size},books.size),unfinished,temporary)
+        }
+        if(account==vault.accountId())mutable.update{it.copy(downloadedBooks=books,cacheUsage=usage,cacheBytes=usage.temporary.bytes+usage.unfinished.bytes)}
+    }
+    fun openDownloadedBooks() {
+        flushProgress()
+        if(mutable.value.destination!=Destination.PROFILE)switchDestination(Destination.PROFILE,restore=false)
+        returnToHome();mutable.update{it.copy(downloadedBooksPage=true)};refreshCacheSize()
+    }
+    fun setDownloadedSort(sort:DownloadedSort){mutable.update{it.copy(downloadedSort=sort)}}
+    fun openDownloadedBook(book:DownloadedBook) {
+        flushProgress();dismissFilePicker();requestJob?.cancel();readingHistory.clear();lastRequest=null
+        try {
+            val doc=api.books.open(book)
+            if(doc==null){mutable.update{it.copy(cacheMessage="本机书籍已不存在，请重新下载。")};refreshCacheSize();return}
+            mutable.update{it.copy(loading=false,error=null,issue=null,immersive=false)};display(doc)
+        }catch(_:Exception){mutable.update{it.copy(cacheMessage="本机书籍暂时无法打开，请重试。")}}
+    }
+    /** Prune only references to deleted files, keeping every unrelated tab and history entry. */
+    private fun forgetLocalFiles(paths:Set<String>) {
+        fun removed(doc:Document?)=doc?.attachment?.localPath in paths
+        fun screen(s:GroveState)=if(removed(s.document))s.copy(document=null,project=null,openingDocument=null,
+            loading=false,downloadProgress=null,headings=emptyList(),error=null)else s
+        readingHistory.removeAll{removed(it)}
+        tabSessions.replaceAll{_,session->session.copy(screen=screen(session.screen),history=session.history.filterNot{removed(it)})}
+        mutable.update(::screen)
+        documentLoads.entries.removeAll{removed(it.value.document)}
+    }
+    private fun forgetCancelledDownloads(keys:Set<String>) {
+        fun screen(s:GroveState)=if(s.openingDocument?.key in keys)s.copy(project=null,openingDocument=null,
+            loading=false,downloadProgress=null,error=null)else s
+        tabSessions.replaceAll{_,session->if(session.screen.openingDocument?.key in keys)
+            session.copy(screen=screen(session.screen),pending=false)else session}
+        mutable.update(::screen)
+    }
+    fun deleteDownloadedBook(book:DownloadedBook) {
+        if(mutable.value.cacheBusy)return
+        cacheJob=viewModelScope.launch {
+            mutable.update{it.copy(cacheBusy=true,cacheMessage=null)}
+            try {
+                flushProgress()
+                documentLoads.remove(book.key)?.job?.cancelAndJoin()
+                withContext(Dispatchers.IO){api.books.delete(book)}
+                forgetLocalFiles(setOf(book.localPath));forgetCancelledDownloads(setOf(book.key));readStorageUsage()
+            }catch(e:CancellationException){throw e}
+            catch(_:Exception){mutable.update{it.copy(cacheMessage="书籍未能删除，请重试。")}}
+            finally{finishCacheOperation()}
+        }
+    }
+    fun clearCache()=clearStorage("all")
+    fun clearUnfinishedDownloads()=clearStorage("unfinished")
+    fun clearTemporaryCache()=clearStorage("temporary")
+    private fun clearStorage(category:String) {
         if(mutable.value.cacheBusy||mutable.value.authBusy)return
         cacheJob=viewModelScope.launch {
             mutable.update{it.copy(cacheBusy=true,cacheMessage=null)}
             try {
                 flushProgress();val pickerJob=filePickerJob;dismissFilePicker()
                 // Wait for blocking downloads to finish cancellation before deleting their files.
-                for(job in listOf(requestJob,libraryJob,imageJob,starSearchJob,pickerJob)+documentLoads.values.map{it.job})job?.cancelAndJoin()
-                documentLoads.clear()
-                pendingImage=null
-                tabSessions.entries.removeAll{it.value.screen.openingDocument!=null||it.value.screen.document?.attachment!=null||it.value.history.any{doc->doc.attachment!=null}}
-                readingHistory.removeAll{it.attachment!=null}
-                val bytes=withContext(Dispatchers.IO){contentCache.clear();contentCache.size()}
-                mutable.update{it.copy(cacheBytes=bytes,cacheMessage="缓存已清理。",imageToSave=null,imageSaving=false,
-                    loading=false,openingDocument=null,downloadProgress=null,starSearchBusy=false,savedRefreshing=false,discoverRefreshing=false)}
+                val affectedLoads=documentLoads.values.filter{load->category=="all"||
+                    if(category=="unfinished")load.busy&&streamedPreviewType(load.target.path)!=null else streamedPreviewType(load.target.path)==null}
+                for(job in affectedLoads.map{it.job})job?.cancelAndJoin()
+                affectedLoads.forEach{documentLoads.remove(it.target.key)}
+                if(category!="unfinished") {
+                    for(job in listOf(requestJob,libraryJob,imageJob,starSearchJob,pickerJob))job?.cancelAndJoin()
+                    pendingImage=null
+                }
+                val references=(tabSessions.values.flatMap{listOfNotNull(it.screen.document)+it.history}+readingHistory+listOfNotNull(mutable.value.document))
+                val paths=references.mapNotNull{it.attachment?.localPath}.filter{category=="all"||
+                    (category=="temporary"&&File(it).toPath().startsWith(getApplication<Application>().cacheDir.toPath()))}.toSet()
+                withContext(Dispatchers.IO){when(category){
+                    "all"->{api.clearAccountFiles();contentCache.clear()}
+                    "unfinished"->contentCache.clearUnfinished()
+                    else->contentCache.clearTemporary()
+                }}
+                forgetLocalFiles(paths);readStorageUsage()
+                val cancelled=affectedLoads.map{it.target.key}.toSet()
+                forgetCancelledDownloads(cancelled)
+                mutable.update{it.copy(cacheMessage="缓存已清理。",
+                    loading=if(category=="unfinished")it.loading else it.openingDocument?.let{target->documentLoads[target.key]?.busy}==true,
+                    imageToSave=if(category=="unfinished")it.imageToSave else null,
+                    imageSaving=category=="unfinished"&&it.imageSaving,
+                    starSearchBusy=category=="unfinished"&&it.starSearchBusy,
+                    savedRefreshing=category=="unfinished"&&it.savedRefreshing,discoverRefreshing=category=="unfinished"&&it.discoverRefreshing)}
             }catch(e:CancellationException){throw e}
             catch(_:Exception){mutable.update{it.copy(cacheMessage="部分缓存未能清理，请稍后重试。")}}
-            finally{mutable.update{it.copy(cacheBusy=false)}}
+            finally{finishCacheOperation()}
         }
     }
     fun previewImage(url:String) {
@@ -498,6 +591,7 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun followLink(url: String): Boolean {
         val doc=mutable.value.document ?: return false
+        val titleHint=markdownLinkTitle(doc,url)
         parseReleaseLink(url,doc)?.let{release->
             if(streamedPreviewType(release.assetName)==null) {
                 mutable.update{it.copy(error="暂不支持预览此 Release 附件，请在 GitHub 中下载后查看。")};return true
@@ -507,13 +601,23 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
                 val project=it.project?.takeIf{p->p.id==release.repo}?:it.projects[release.repo.fullName]?:Project(release.repo)
                 it.copy(project=project,ref=if(doc.repo==release.repo)it.ref else project.branch,headings=emptyList(),progress=0f)
             }
-            startDocument(release.target);return true
+            startDocument(release.target,titleHint=titleHint);return true
         }
         if(url.startsWith(doc.rawRoot)) {
             val path=runCatching { URI(url).path.removePrefix(URI(doc.rawRoot).path) }.getOrNull() ?: return false
-            if(path.isNotBlank()) { openFile(path);return true }
+            if(path.isNotBlank()) {
+                dismissFilePicker();flushProgress();readingHistory.addLast(doc)
+                startDocument(DocumentTarget(doc.repo,doc.ref,path),titleHint=titleHint);return true
+            }
         }
         return false
+    }
+    private fun markdownLinkTitle(doc:Document,url:String):String? {
+        if(!doc.markdown)return null
+        return Regex("\\[([^]\\n]+)]\\(([^\\s)]+)(?:\\s+\"[^\"]*\")?\\)").findAll(doc.content).firstOrNull{match->
+            val href=match.groupValues[2].trim('<','>')
+            href==url||runCatching{URI(doc.rawRoot+encodePath(doc.path)).resolve(href).toString()==url}.getOrDefault(false)
+        }?.groupValues?.get(1)
     }
     fun discoveryFilter(category: Category=mutable.value.category,language: String=mutable.value.language,newProjects: Boolean=mutable.value.newProjects) {
         val s=mutable.value

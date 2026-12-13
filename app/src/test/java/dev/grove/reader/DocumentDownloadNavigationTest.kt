@@ -5,6 +5,7 @@ import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import androidx.lifecycle.ViewModelStore
 import dev.grove.reader.data.GitHubClient
+import dev.grove.reader.data.DownloadedBooks
 import dev.grove.reader.domain.*
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -120,6 +121,26 @@ class DocumentDownloadNavigationTest {
         model.navigate(Destination.LIBRARY)
         assertNull(model.state.value.project);assertNull(model.state.value.openingDocument)
         assertFalse(app.cacheDir.walkTopDown().any{it.isFile})
+    }
+    @Test fun deletingOneBookCancelsOnlyItsTransferAndPrunesOnlyItsHistoryReferences() {
+        val books=DownloadedBooks(app.filesDir){"anonymous"}
+        val repo=RepoId("owner","repo")
+        val file=books.target(repo,"main","first.pdf","old").apply{writeBytes(app.cacheDir.resolve("source.pdf").readBytes())}
+        val old=books.index(file,repo,"main","first.pdf",PreviewKind.PDF,"application/pdf","old")
+        open("first.pdf");model.navigate(Destination.SAVED);open("second.pdf");model.navigate(Destination.PROFILE)
+        await{!model.state.value.cacheBusy}
+        val other=Document(repo,"main","other.pdf","",Attachment(PreviewKind.PDF,"application/pdf","/other-local-file"))
+        @Suppress("UNCHECKED_CAST")
+        val history=GroveViewModel::class.java.getDeclaredField("readingHistory").apply{isAccessible=true}.get(model) as ArrayDeque<Document>
+        history.addLast(old.document());history.addLast(other)
+        model.deleteDownloadedBook(old)
+        gates["first.pdf"]!!.countDown();await{!model.state.value.cacheBusy&&finished["first.pdf"]?.get()==1}
+        assertFalse(file.exists());assertEquals(listOf(other),history.toList())
+        assertNull(finished["second.pdf"]?.get())
+        model.navigate(Destination.LIBRARY);assertNull(model.state.value.project)
+        model.navigate(Destination.SAVED);assertEquals("second.pdf",model.state.value.openingDocument?.path)
+        gates["second.pdf"]!!.countDown();await{model.state.value.document?.path=="second.pdf"}
+        assertEquals(1,calls["second.pdf"]!!.get())
     }
     @Test fun logoutDiscardsDetachedDownloadsWithoutRestoringOldAccountFiles() {
         open("first.pdf");model.navigate(Destination.PROFILE);model.logout()
