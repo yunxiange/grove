@@ -77,7 +77,6 @@ fun EpubPreview(document:Document,fontSize:Int,warm:Boolean,initialProgress:Floa
     if(selectedPath==null){Column(modifier){Spacer(Modifier.weight(1f));bottomBar(EpubNavigation(0,0))};return}
     val index=current.chapters.indexOfFirst{it.path==selectedPath}.coerceAtLeast(0)
     val chapter=current.chapters[index]
-    val activePath by rememberUpdatedState(chapter.path)
     fun select(link:EpubLink) {
         val path=current.pageAliases[link.path]?:link.path
         val next=current.chapters.indexOfFirst{it.path==path}
@@ -129,18 +128,20 @@ fun EpubPreview(document:Document,fontSize:Int,warm:Boolean,initialProgress:Floa
             val url=EpubArchive.rootUrl(file)+encodePath(displayedPath)
             val currentAnchor=anchor.takeIf{displayedPath==chapter.path}
             val chapterDocument=document.copy(path=document.path+"/"+displayedPath,content=loaded.second,originUrl=url+(currentAnchor?.let{"#"+encode(it)}?:""))
+            // Read the selected path directly: a swipe and an old progress event
+            // can both arrive before the next recomposition updates the reader.
             DocumentReader(chapterDocument,fontSize,warm,chapterProgress,{target->
                 if(target.startsWith(EpubArchive.rootUrl(file))) {
                     val uri=runCatching{URI(target)}.getOrNull()
                     val relative=uri?.rawPath?.substringAfter("/epub/${file.name}/")
                     if(relative!=null)EpubArchive.resolve(displayedPath,"/"+relative+(uri.rawFragment?.let{"#$it"}?:""))?.let(::select)
                 }else onLink(target)
-            },{_,value->if(activePath==displayedPath){
+            },{_,value->if(selectedPath==displayedPath){
                 chapterProgress=value
                 onProgress(((displayedIndex+value)/current.chapters.size).coerceIn(0f,1f))
             }},{_,_->},currentAnchor,Modifier.fillMaxSize(),onPageSwipe={direction->
                 val next=displayedIndex+direction
-                if(activePath==displayedPath&&error==null&&next in current.chapters.indices)select(EpubLink(current.chapters[next].path))
+                if(selectedPath==displayedPath&&error==null&&next in current.chapters.indices)select(EpubLink(current.chapters[next].path))
             },canSwipePrevious=displayedIndex>0,canSwipeNext=displayedIndex<current.chapters.lastIndex)
         }else if(error==null)CircularProgressIndicator(Modifier.align(Alignment.Center).size(25.dp),color=Muted)
         if(error!=null)Text(error!!,Modifier.align(Alignment.TopCenter).padding(24.dp),fontSize=12.sp,color=Muted)

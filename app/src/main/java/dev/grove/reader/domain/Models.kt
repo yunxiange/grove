@@ -48,7 +48,7 @@ data class Document(val repo: RepoId, val ref: String, val path: String, val con
     val markdown get() = attachment == null && (path.endsWith(".md", true) || path.endsWith(".markdown", true))
     val svg get() = attachment?.kind==PreviewKind.IMAGE&&attachment.mimeType=="image/svg+xml"
     val rawRoot get() = "https://raw.githubusercontent.com/${repo.fullName}/${encodePath(ref)}/"
-    val url get() = originUrl ?: (rawRoot + encodePath(path))
+    val url get() = originUrl ?: releaseLink(repo,ref,path)?.url ?: (rawRoot + encodePath(path))
 }
 data class UserProfile(val id: String, val login: String)
 data class RepositoryVisit(val repo:RepoId,val visitedAt:Long,val pinned:Boolean=false)

@@ -225,7 +225,11 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
     private fun display(document: Document) {
         rememberVisit(document.repo)
         val progress=store.progress(document.key)
-        mutable.update { it.copy(document=document,openingDocument=null,downloadProgress=null,ref=document.ref,tab=RepoTab.READ,raw=false,progress=progress,headings=emptyList()) }
+        mutable.update {
+            val project=it.project?.takeIf{p->p.id==document.repo}?:it.projects[document.repo.fullName]?:Project(document.repo)
+            val ref=if(releaseLink(document.repo,document.ref,document.path)!=null)it.ref.takeUnless{r->r.startsWith("release:")}?:project.branch else document.ref
+            it.copy(project=project,document=document,openingDocument=null,downloadProgress=null,ref=ref,tab=RepoTab.READ,raw=false,progress=progress,headings=emptyList())
+        }
     }
     fun openBookmark(bookmark: Bookmark) {
         dismissFilePicker()
@@ -389,7 +393,7 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun flushProgress() {
         val s=mutable.value;val doc=s.document ?: return
-        if((!doc.markdown&&doc.attachment?.kind?.ebook!=true) || s.raw) return
+        if((!doc.markdown&&doc.attachment?.kind?.ebook!=true&&doc.attachment?.kind!=PreviewKind.PDF) || s.raw) return
         val bookmark=Bookmark(doc.repo,doc.ref,doc.path,s.progress)
         store.saveProgress(bookmark);mutable.update { it.copy(resume=bookmark) };lastSaved=System.currentTimeMillis()
     }
@@ -494,6 +498,17 @@ class GroveViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun followLink(url: String): Boolean {
         val doc=mutable.value.document ?: return false
+        parseReleaseLink(url,doc)?.let{release->
+            if(streamedPreviewType(release.assetName)==null) {
+                mutable.update{it.copy(error="暂不支持预览此 Release 附件，请在 GitHub 中下载后查看。")};return true
+            }
+            dismissFilePicker();flushProgress();readingHistory.addLast(doc)
+            mutable.update{
+                val project=it.project?.takeIf{p->p.id==release.repo}?:it.projects[release.repo.fullName]?:Project(release.repo)
+                it.copy(project=project,ref=if(doc.repo==release.repo)it.ref else project.branch,headings=emptyList(),progress=0f)
+            }
+            startDocument(release.target);return true
+        }
         if(url.startsWith(doc.rawRoot)) {
             val path=runCatching { URI(url).path.removePrefix(URI(doc.rawRoot).path) }.getOrNull() ?: return false
             if(path.isNotBlank()) { openFile(path);return true }

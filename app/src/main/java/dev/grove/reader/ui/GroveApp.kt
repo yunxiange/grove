@@ -577,7 +577,8 @@ private fun formatStars(stars:Int)=if(stars>=1000)"%.1fk".format(stars/1000f)els
                             fontFamily=FontFamily.Monospace,maxLines=1,overflow=TextOverflow.MiddleEllipsis)
                     }
                 }
-                Text("${bookmark.repo.fullName} · ${bookmark.ref}",fontSize=10.sp,color=Muted)
+                val source=releaseLink(bookmark.repo,bookmark.ref,bookmark.path)?.let{"Release ${it.tag}"}?:bookmark.ref
+                Text("${bookmark.repo.fullName} · $source",fontSize=10.sp,color=Muted)
             }
         }
         HorizontalDivider(Modifier.padding(top=10.dp),color=Rule)
@@ -819,7 +820,8 @@ private fun formatCacheSize(bytes:Long):String=when {
     ReaderDocumentHeader(doc,s.raw,s.immersive,s.bookmarks.any{it.key==doc.key},model::toggleRaw,model::toggleImmersive,model::toggleBookmark,
         pdfZoomPercent,{pdfZoomPercent=it})
     HorizontalDivider(Modifier.padding(horizontal=20.dp),color=Rule)
-    if(doc.attachment?.kind==PreviewKind.PDF)PdfPreview(java.io.File(doc.attachment.localPath),Modifier.weight(1f).fillMaxWidth(),zoomPercent=pdfZoomPercent)
+    if(doc.attachment?.kind==PreviewKind.PDF)PdfPreview(java.io.File(doc.attachment.localPath),Modifier.weight(1f).fillMaxWidth(),zoomPercent=pdfZoomPercent,
+        initialProgress=s.progress,onProgress={model.progress(doc.key,it)})
     else if(doc.attachment?.kind==PreviewKind.EPUB)key(doc.key,doc.attachment.localPath){EpubPreview(doc,s.fontSize,s.warm,s.progress,{model.progress(doc.key,it)},onLink,epubContents,{epubContents=false},Modifier.weight(1f).fillMaxWidth()) {navigation->
         EpubReadingToolbar(navigation,s.progress,files,{epubContents=true},settings)
     }}

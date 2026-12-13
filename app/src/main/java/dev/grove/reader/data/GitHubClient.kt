@@ -86,6 +86,7 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
         JSONObject(request("/repos/${id.fullName}/readme?ref=${encode(ref)}")))
     suspend fun document(id: RepoId, ref: String, path: String,
         onDownloadProgress:suspend (FileDownloadProgress)->Unit={}): Document {
+        releaseLink(id,ref,path)?.let{return releaseDocument(it,onDownloadProgress)}
         val expectedAccount=account()
         val route="/repos/${id.fullName}/contents/${encodePath(path)}?ref=${encode(ref)}"
         val streamedType=streamedPreviewType(path)
@@ -141,39 +142,74 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
         return if(status==413||Regex("too large|larger than.{0,30}100|blobs? up to 100",RegexOption.IGNORE_CASE).containsMatchIn(message))
             "GitHub 服务端不支持通过此接口读取该大文件，请在 GitHub 中下载后查看。" else null
     }
+    private data class ReleaseAsset(val link:ReleaseLink,val revision:String,val digest:String)
+    private suspend fun releaseDocument(link:ReleaseLink,onDownloadProgress:suspend (FileDownloadProgress)->Unit):Document {
+        val expectedAccount=account()
+        val type=streamedPreviewType(link.assetName)?:throw GitHubException("暂不支持预览此 Release 附件，请在 GitHub 中下载后查看。")
+        // Reauthorize metadata even on cache hits. Never use a browser download URL for a private asset.
+        val json=try{JSONObject(request("/repos/${link.repo.fullName}/releases/tags/${encode(link.tag)}",false))}
+        catch(e:GitHubException){if(e.status==404)throw GitHubException("未找到 Release ${link.tag}，请检查标签、登录和仓库授权。",404)else throw e}
+        currentCoroutineContext().ensureActive()
+        if(account()!=expectedAccount)throw kotlinx.coroutines.CancellationException("账号已切换")
+        val assets=json.optJSONArray("assets")?:JSONArray()
+        val releaseId=json.optLong("id")
+        val asset=(0 until assets.length()).map{assets.getJSONObject(it)}.firstOrNull{it.optString("name")==link.assetName}
+            ?:(if(releaseId>0&&assets.length()>=30)findPaginatedReleaseAsset(link,releaseId,expectedAccount)else null)
+            ?:throw GitHubException("Release ${link.tag} 中未找到附件 ${link.assetName}。",404)
+        val assetId=asset.optLong("id").takeIf{it>0}?:throw GitHubException("Release 附件信息无效，请重试。")
+        val digest=asset.optString("digest").takeUnless{it=="null"}.orEmpty()
+        val updated=asset.optString("updated_at").takeUnless{it=="null"}.orEmpty()
+        // A stable ID plus updated_at/digest versions both completed caches and resumable partials.
+        val release=ReleaseAsset(link,"$assetId:$updated:$digest",digest)
+        return downloadAttachment(link.repo,link.ref,link.assetName,"/repos/${link.repo.fullName}/releases/assets/$assetId",
+            asset,expectedAccount,type,onDownloadProgress,release)
+    }
+    private suspend fun findPaginatedReleaseAsset(link:ReleaseLink,releaseId:Long,expectedAccount:String):JSONObject? {
+        for(page in 1..10) {
+            currentCoroutineContext().ensureActive()
+            if(account()!=expectedAccount)throw kotlinx.coroutines.CancellationException("账号已切换")
+            val pageAssets=JSONArray(request("/repos/${link.repo.fullName}/releases/$releaseId/assets?per_page=100&page=$page",false))
+            val match=(0 until pageAssets.length()).map{pageAssets.getJSONObject(it)}.firstOrNull{it.optString("name")==link.assetName}
+            if(match!=null)return match
+            if(pageAssets.length()<100)return null
+        }
+        return null
+    }
     private suspend fun downloadAttachment(id:RepoId,ref:String,path:String,route:String,json:JSONObject,expectedAccount:String,type:PreviewType,
-        onDownloadProgress:suspend (FileDownloadProgress)->Unit):Document {
+        onDownloadProgress:suspend (FileDownloadProgress)->Unit,release:ReleaseAsset?=null):Document {
         val key="${cacheDir.absolutePath}:$expectedAccount:${id.fullName}:$ref:$path"
         return attachmentLocks.getOrPut(key){Mutex()}.withLock {
-            streamAttachment(id,ref,path,route,json,expectedAccount,type,onDownloadProgress)
+            streamAttachment(id,ref,path,route,json,expectedAccount,type,onDownloadProgress,release)
         }
     }
     private suspend fun streamAttachment(id:RepoId,ref:String,path:String,route:String,json:JSONObject,expectedAccount:String,type:PreviewType,
-        onDownloadProgress:suspend (FileDownloadProgress)->Unit):Document=withContext(Dispatchers.IO) {
+        onDownloadProgress:suspend (FileDownloadProgress)->Unit,release:ReleaseAsset?):Document=withContext(Dispatchers.IO) {
         val label=type.kind.name
         fun checkAccount(){if(account()!=expectedAccount)throw kotlinx.coroutines.CancellationException("账号已切换")}
         fun document(file:File)=Document(id,ref,path,"",Attachment(type.kind,type.mimeType,file.absolutePath))
         checkAccount()
         val folder=File(cacheDir,"attachments/"+hash(expectedAccount)).apply{mkdirs()}
-        val revision=json.optString("sha")
+        val revision=release?.revision?:json.optString("sha")
+        val metadataSize=json.optLong("size",-1).takeIf{it>=0}
         val target=File(folder,hash("${id.fullName}:$ref:$path:$revision"))
         if(revision.isNotBlank()&&target.isFile&&target.length()>0&&
-            (json.optLong("size")<=0||target.length()==json.optLong("size"))) {
+            (if(release!=null)metadataSize==null||target.length()==metadataSize else json.optLong("size")<=0||target.length()==json.optLong("size"))) {
             checkAccount();return@withContext document(target)
         }
         val partialPrefix=hash("${id.fullName}:$ref:$path")+"-"
         val partial=File(folder,partialPrefix+hash(revision)+".part")
         folder.listFiles { f->f.name.startsWith(partialPrefix)&&f.extension=="part"&&f!=partial }?.forEach{it.delete()}
         var offset=if(revision.isNotBlank()&&partial.isFile)partial.length()else 0L
-        if(json.optLong("size")>0&&offset>json.optLong("size")){partial.delete();offset=0}
+        val maximumSize=if(release!=null)metadataSize else json.optLong("size").takeIf{it>0}
+        if(maximumSize!=null&&offset>maximumSize){partial.delete();offset=0}
         var connection:HttpURLConnection?=null
         var retainPartial=false
         fun resumablePause(error:Throwable)=revision.isNotBlank()&&account()==expectedAccount&&
             generateSequence(error){it.cause}.any{it is DownloadPausedException}
-        var expectedLength:Long?=json.optLong("size").takeIf{it>0}
+        var expectedLength:Long?=if(release!=null)metadataSize else json.optLong("size").takeIf{it>0}
         // Contents raw responses can ignore Range. The freshly authorized metadata supplies a
         // short-lived URL on GitHub's raw host, which supports partial responses.
-        val rawUrl=runCatching{URL(json.optString("download_url"))}.getOrNull()?.takeIf{
+        val rawUrl=if(release!=null)null else runCatching{URL(json.optString("download_url"))}.getOrNull()?.takeIf{
             it.protocol=="https"&&it.host=="raw.githubusercontent.com"&&it.userInfo==null&&(it.port==-1||it.port==443)
         }
         suspend fun report(bytes:Long) {
@@ -181,16 +217,20 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
             onDownloadProgress(FileDownloadProgress(bytes,expectedLength?.takeIf{bytes<=it},type.kind))
         }
         suspend fun commit(total:Long):Document {
+            if(release!=null&&metadataSize!=null&&total!=metadataSize)throw GitHubException("$label 文件大小校验失败，请重试。")
             val prefix=partial.inputStream().use{input->val bytes=ByteArray(78);val n=input.read(bytes);bytes.copyOf(n.coerceAtLeast(0))}
             if(previewType(path,prefix)?.kind!=type.kind)throw GitHubException("下载内容不是有效的 $label 文件。")
-            if(revision.matches(Regex("[0-9a-fA-F]{40}"))) {
-                val digest=MessageDigest.getInstance("SHA-1").apply{update("blob $total\u0000".toByteArray())}
+            val sha256=release?.digest?.takeIf{it.startsWith("sha256:")}
+            if(sha256!=null&&!sha256.matches(Regex("sha256:[0-9a-fA-F]{64}")))throw GitHubException("Release 附件 SHA-256 信息无效，请重试。")
+            if(sha256!=null||(release==null&&revision.matches(Regex("[0-9a-fA-F]{40}")))) {
+                val digest=MessageDigest.getInstance(if(sha256!=null)"SHA-256"else"SHA-1")
+                if(sha256==null)digest.update("blob $total\u0000".toByteArray())
                 partial.inputStream().use{input->val buffer=ByteArray(65536);while(true){
                     currentCoroutineContext().ensureActive();checkAccount()
                     val n=input.read(buffer);if(n<0)break;digest.update(buffer,0,n)
                 }}
                 val actual=digest.digest().joinToString(""){"%02x".format(it)}
-                if(!actual.equals(revision,true))throw GitHubException("文件版本已变化或下载校验失败，请重试。")
+                if(!actual.equals(sha256?.removePrefix("sha256:")?:revision,true))throw GitHubException("文件版本已变化或下载校验失败，请重试。")
             }
             currentCoroutineContext().ensureActive();checkAccount()
             if(!partial.renameTo(target))throw java.io.IOException("Unable to commit attachment cache")
@@ -206,18 +246,34 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
             var length:Long
             while(true) {
                 currentCoroutineContext().ensureActive();checkAccount()
-                val active=connectionFactory(rawUrl?:URL("https://api.github.com$route"));connection=active
+                var active=connectionFactory(rawUrl?:URL("https://api.github.com$route"));connection=active
                 active.connectTimeout=15_000;active.readTimeout=25_000;active.instanceFollowRedirects=false
-                active.setRequestProperty("Accept","application/vnd.github.raw+json")
+                active.setRequestProperty("Accept",if(release!=null)"application/octet-stream"else"application/vnd.github.raw+json")
                 active.setRequestProperty("Accept-Encoding","identity")
                 active.setRequestProperty("X-GitHub-Api-Version","2022-11-28")
                 active.setRequestProperty("User-Agent","Grove-Android/0.4.2")
                 // Private raw URLs already contain a temporary download token. Never forward
                 // the account bearer token beyond api.github.com, or follow a redirect with it.
                 if(rawUrl==null)token().takeIf{it.isNotBlank()}?.let{active.setRequestProperty("Authorization","Bearer $it")}
-                if(offset>0)active.setRequestProperty("Range","bytes=$offset-")
+                if(offset>0&&release==null)active.setRequestProperty("Range","bytes=$offset-")
                 currentCoroutineContext().ensureActive();checkAccount()
-                val status=active.responseCode
+                var status=active.responseCode
+                if(release!=null&&status==302) {
+                    val signed=runCatching{URL(active.getHeaderField("Location"))}.getOrNull()?.takeIf{
+                        it.protocol=="https"&&it.userInfo==null&&(it.port==-1||it.port==443)&&
+                            it.host in setOf("objects.githubusercontent.com","release-assets.githubusercontent.com","github-releases.githubusercontent.com")
+                    }?:throw GitHubException("Release 附件下载地址无效，请重试。")
+                    active.disconnect();connection=null
+                    currentCoroutineContext().ensureActive();checkAccount()
+                    active=connectionFactory(signed);connection=active
+                    active.connectTimeout=15_000;active.readTimeout=25_000;active.instanceFollowRedirects=false
+                    active.setRequestProperty("Accept","application/octet-stream")
+                    active.setRequestProperty("Accept-Encoding","identity")
+                    active.setRequestProperty("User-Agent","Grove-Android/0.4.2")
+                    if(offset>0)active.setRequestProperty("Range","bytes=$offset-")
+                    // This is deliberately a new connection with no account Authorization header.
+                    currentCoroutineContext().ensureActive();checkAccount();status=active.responseCode
+                }
                 val range=if(status==206)Regex("bytes (\\d+)-(\\d+)/(\\d+|\\*)").matchEntire(active.getHeaderField("Content-Range").orEmpty())else null
                 val start=range?.groupValues?.get(1)?.toLongOrNull()
                 val end=range?.groupValues?.get(2)?.toLongOrNull()
@@ -229,12 +285,17 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
                 }
                 if(status !in 200..299) {
                     retainPartial=revision.isNotBlank()&&account()==expectedAccount
-                    throw GitHubException(largeFileSizeError(active,status)?:if(status==401||status==403)"无法读取 $label，请检查登录和仓库授权。"else"$label 下载失败（$status），请重试。",status)
+                    val expiredSignature=release!=null&&active.url.host!="api.github.com"&&(status==401||status==403)
+                    throw GitHubException((if(release==null)largeFileSizeError(active,status)else null)?:
+                        if(expiredSignature)"Release 附件下载地址已过期或暂不可用，点击重试继续。"
+                        else if(status==401||status==403)"无法读取 $label，请检查登录和仓库授权。"
+                        else if(release!=null&&status==404)"未找到 Release 附件，请检查登录和仓库授权。"
+                        else"$label 下载失败（$status），请重试。",if(expiredSignature&&status==401)null else status)
                 }
                 // A server may ignore Range and return the whole file. Replace rather than append.
                 if(status!=206)offset=0
                 length=active.contentLengthLong
-                expectedLength=rangeTotal?:if(status==206)json.optLong("size").takeIf{it>0}?:end?.plus(1)
+                expectedLength=if(release!=null&&metadataSize!=null)metadataSize else rangeTotal?:if(status==206)json.optLong("size").takeIf{it>0}?:end?.plus(1)
                     else length.takeIf{it>0}?:json.optLong("size").takeIf{it>0}
                 break
             }
@@ -254,7 +315,7 @@ class GitHubClient(private val cacheDir: File, private val token: () -> String =
             }}
             if((length>=0&&total-offset!=length)||(expectedLength!=null&&total!=expectedLength)) {
                 retainPartial=revision.isNotBlank()&&(expectedLength?.let{total<it}?:true)
-                report(total);throw GitHubException("$label 下载未完成，请重试。")
+                report(total);throw GitHubException(if(release!=null)"$label 文件大小校验失败，下载未完成，请重试。"else"$label 下载未完成，请重试。")
             }
             commit(total)
         }catch(e:kotlinx.coroutines.CancellationException){

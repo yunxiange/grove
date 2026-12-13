@@ -43,6 +43,7 @@ import kotlinx.coroutines.NonCancellable
 import java.io.File
 import kotlin.math.min
 import kotlin.math.sqrt
+import kotlin.math.roundToInt
 import kotlin.math.abs
 
 private class PdfSession(file:File):AutoCloseable {
@@ -69,7 +70,7 @@ private class PdfSession(file:File):AutoCloseable {
 }
 
 @Composable
-fun PdfPreview(file:File,modifier:Modifier=Modifier,zoomPercent:Int=100) {
+fun PdfPreview(file:File,modifier:Modifier=Modifier,zoomPercent:Int=100,initialProgress:Float=0f,onProgress:(Float)->Unit={}) {
     var error by remember(file.absolutePath){mutableStateOf<String?>(null)}
     val session by produceState<PdfSession?>(null,file.absolutePath) {
         var opened:PdfSession?=null
@@ -84,6 +85,14 @@ fun PdfPreview(file:File,modifier:Modifier=Modifier,zoomPercent:Int=100) {
         finally {withContext(NonCancellable+Dispatchers.IO){opened?.close()}}
     }
     var page by rememberSaveable(file.absolutePath){mutableIntStateOf(0)}
+    var restored by rememberSaveable(file.absolutePath){mutableStateOf(false)}
+    val initial=remember(file.absolutePath){initialProgress}
+    val progress by rememberUpdatedState(onProgress)
+    LaunchedEffect(session,page) {
+        val current=session?:return@LaunchedEffect
+        if(!restored){page=(initial.coerceIn(0f,1f)*(current.pages-1)).roundToInt();restored=true}
+        else progress(if(current.pages<=1)1f else page.toFloat()/(current.pages-1))
+    }
     val zoom=zoomPercent/100f
     Column(modifier) {
         val current=session

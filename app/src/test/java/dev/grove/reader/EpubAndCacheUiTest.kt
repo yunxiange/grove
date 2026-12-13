@@ -231,12 +231,60 @@ class EpubAndCacheUiTest {
             compose.waitForIdle()
         }
         swipe("one",-1);compose.onNodeWithContentDescription("上一章").assertIsNotEnabled()
-        swipe("one",1);awaitChapter(2);awaitReaderPath("text/two.xhtml")
+        compose.runOnIdle {
+            val bridge=shadowOf(original).getJavascriptInterface("Grove")
+            val report=bridge.javaClass.getDeclaredMethod("progress",String::class.java,Float::class.javaPrimitiveType).apply{isAccessible=true}
+            val turn=bridge.javaClass.getDeclaredMethod("swipePage",String::class.java,Int::class.javaPrimitiveType).apply{isAccessible=true}
+            val first="owner/repo:main:books/reading.epub/OPS/text/one.xhtml"
+            // A scroll report already queued behind the swipe must still belong
+            // to the outgoing page, even before Compose has recomposed the reader.
+            turn.invoke(bridge,first,1)
+            report.invoke(bridge,first,.7f)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+        awaitChapter(2);awaitReaderPath("text/two.xhtml")
+        compose.runOnIdle {
+            val payload=JSONObject(original.javaClass.getDeclaredField("payload").apply{isAccessible=true}.get(original) as String)
+            assertEquals("新章节必须从顶部开始，不能继承旧章节迟到的滚动位置",0.0,payload.getDouble("progress"),.001)
+        }
         assertDirections(true,false)
         swipe("one",-1);swipe("two",0);swipe("two",1)
         compose.onNodeWithContentDescription("下一章").assertIsNotEnabled()
-        swipe("two",-1);awaitChapter(1);awaitReaderPath("text/one.xhtml")
+        compose.runOnIdle {
+            val bridge=shadowOf(original).getJavascriptInterface("Grove")
+            val report=bridge.javaClass.getDeclaredMethod("progress",String::class.java,Float::class.javaPrimitiveType).apply{isAccessible=true}
+            val turn=bridge.javaClass.getDeclaredMethod("swipePage",String::class.java,Int::class.javaPrimitiveType).apply{isAccessible=true}
+            val second="owner/repo:main:books/reading.epub/OPS/text/two.xhtml"
+            turn.invoke(bridge,second,-1);report.invoke(bridge,second,.45f)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+        awaitChapter(1);awaitReaderPath("text/one.xhtml")
+        compose.runOnIdle {
+            val payload=JSONObject(original.javaClass.getDeclaredField("payload").apply{isAccessible=true}.get(original) as String)
+            assertEquals("返回上一章也应从顶部开始",0.0,payload.getDouble("progress"),.001)
+        }
         compose.runOnIdle{assertSame(original,webView(compose.activity.window.decorView))}
+    }
+    @Test fun savedEpubPositionRestoresWithinTheChapterButTurningStartsAtTheTop() {
+        compose.runOnIdle {
+            val bookmark=Bookmark(RepoId("owner","repo"),"main","books/reading.epub",.75f)
+            ReadingStore(app,"100").saveProgress(bookmark)
+            model.openBookmark(bookmark)
+        }
+        awaitChapter(2);awaitReaderPath("text/two.xhtml")
+        compose.runOnIdle {
+            val reader=webView(compose.activity.window.decorView)!!
+            val payload=JSONObject(reader.javaClass.getDeclaredField("payload").apply{isAccessible=true}.get(reader) as String)
+            assertEquals("续读应保留本章内的位置",.5,payload.getDouble("progress"),.001)
+        }
+        compose.onNodeWithText("本章 50%").assertIsDisplayed()
+        compose.onNodeWithContentDescription("上一章").performClick()
+        awaitChapter(1);awaitReaderPath("text/one.xhtml")
+        compose.runOnIdle {
+            val reader=webView(compose.activity.window.decorView)!!
+            val payload=JSONObject(reader.javaClass.getDeclaredField("payload").apply{isAccessible=true}.get(reader) as String)
+            assertEquals(0.0,payload.getDouble("progress"),.001)
+        }
     }
     @Test fun epubOpensFromRepositoryHasContentsAndSavesWholeBookProgress() {
         compose.runOnIdle{model.openBookmark(Bookmark(RepoId("owner","repo"),"main","books/reading.epub"))}
